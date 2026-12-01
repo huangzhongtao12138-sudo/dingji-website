@@ -189,6 +189,12 @@
       height: 100%;
       display: block;
     }
+    .stage.is-motion-paused .fallback-field {
+      animation-play-state: paused;
+    }
+    @media (prefers-reduced-motion: reduce) {
+      .fallback-field { animation: none; }
+    }
     .field-mask {
       z-index: 2;
       background:
@@ -203,7 +209,8 @@
         radial-gradient(circle, rgba(32,33,29,.22) 0 1px, transparent 1px),
         radial-gradient(circle, rgba(255,255,255,.35) 0 1px, transparent 1px);
       background-size: 4px 4px, 9px 9px;
-      animation: grainMove .5s steps(2, end) infinite;
+      /* Keep the paper texture static; moving it repaints the full hero. */
+      animation: none;
     }
 
     .nav {
@@ -4898,6 +4905,14 @@
     let shapeIndex = 0;
     let frame = 0;
     let lastAuto = 0;
+    const shapeCache = new Map();
+    // Quantize opacity into eight levels per color: at most 16 fills per frame.
+    const particleBatches = Array.from({ length: 16 }, (_, i) => ({
+      color: i < 8 ? '#1f201c' : '#f30700',
+      alpha: .28 + (i % 8) * (.58 / 7),
+      path: null,
+      used: false
+    }));
 
     function setupAboutVideo() {
       if (!aboutVideo || !aboutScene) return;
@@ -4934,15 +4949,21 @@
     ];
 
     function resize() {
-      dpr = Math.min(window.devicePixelRatio || 1, 1.35);
-      width = window.innerWidth;
-      height = window.innerHeight;
+      const nextWidth = window.innerWidth;
+      const nextHeight = window.innerHeight;
+      const nextDpr = Math.min(window.devicePixelRatio || 1, 1.35);
+      if (width === nextWidth && height === nextHeight && dpr === nextDpr) return;
+      dpr = nextDpr;
+      width = nextWidth;
+      height = nextHeight;
+      shapeCache.clear();
       canvas.width = Math.floor(width * dpr);
       canvas.height = Math.floor(height * dpr);
       canvas.style.width = width + 'px';
       canvas.style.height = height + 'px';
       ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
       setShape(shapeIndex, true);
+      startParticles();
     }
 
     function buildTargets(drawFn) {
@@ -5006,7 +5027,11 @@
 
     function setShape(index, instant = false) {
       shapeIndex = (index + buildings.length) % buildings.length;
-      targets = buildTargets(buildings[shapeIndex].draw);
+      if (!shapeCache.has(shapeIndex)) {
+        shapeCache.set(shapeIndex, buildTargets(buildings[shapeIndex].draw));
+      }
+      targets = shapeCache.get(shapeIndex);
+      instant = instant || reducedMotionQuery.matches;
       if (nameEl) nameEl.textContent = buildings[shapeIndex].name;
 
       while (particles.length < targets.length) {
@@ -5042,6 +5067,7 @@
         }
       });
       lastAuto = performance.now();
+      startParticles();
     }
 
     function drawEiffel(o, s) {
@@ -5637,21 +5663,28 @@
     let particlesVisible = true;
     let lastParticleFrame = 0;
     function startParticles() {
-      if (!particleRaf && particlesVisible && !document.hidden) particleRaf = requestAnimationFrame(tick);
+      if (!particleRaf && particlesVisible && !document.hidden) {
+        particleRaf = requestAnimationFrame(tick);
+      }
     }
     function tick(now) {
       particleRaf = 0;
       if (!particlesVisible || document.hidden) return;
-      if (now - lastParticleFrame < 1000 / 30 && !reducedMotionQuery.matches) {
+      const elapsed = now - lastParticleFrame;
+      if (elapsed < 1000 / 60 - .5 && !reducedMotionQuery.matches) {
         startParticles();
         return;
       }
+      // Preserve the original 30 Hz motion speed across 60/120 Hz displays.
+      const dt = lastParticleFrame ? Math.min(elapsed, 50) / (1000 / 30) : 1;
       lastParticleFrame = now;
-      frame++;
+      frame += dt;
+      const dampingXY = Math.pow(.9, dt);
+      const dampingZ = Math.pow(.88, dt);
       const pointerInfluence = mouse.active || mouse.down;
       if (pointerInfluence) {
-        mouse.x += (mouse.tx - mouse.x) * .18;
-        mouse.y += (mouse.ty - mouse.y) * .18;
+        mouse.x += (mouse.tx - mouse.x) * (1 - Math.pow(.82, dt));
+        mouse.y += (mouse.ty - mouse.y) * (1 - Math.pow(.82, dt));
       }
 
       ctx.clearRect(0, 0, width, height);
@@ -5659,6 +5692,10 @@
       const radius = mouse.down ? 220 : 150;
       const radiusSq = radius * radius;
 
+      for (const batch of particleBatches) {
+        batch.path = new Path2D();
+        batch.used = false;
+      }
       for (let i = 0; i < particles.length; i++) {
         const p = particles[i];
         const floatX = Math.sin(frame * .009 + p.phase) * 2.8;
@@ -5678,25 +5715,35 @@
           ay += (dy / dist) * force;
         }
 
-        p.vx = (p.vx + ax) * .9;
-        p.vy = (p.vy + ay) * .9;
-        p.vz = (p.vz + az) * .88;
-        p.x += p.vx;
-        p.y += p.vy;
-        p.z += p.vz;
+        p.vx = (p.vx + ax * dt) * dampingXY;
+        p.vy = (p.vy + ay * dt) * dampingXY;
+        p.vz = (p.vz + az * dt) * dampingZ;
+        p.x += p.vx * dt;
+        p.y += p.vy * dt;
+        p.z += p.vz * dt;
 
         const glow = p.c > .82;
         const depth = Math.max(-120, Math.min(140, p.z));
         const perspective = 1 + depth / 420;
         const size = p.size * perspective * (glow ? 1.65 : 1.05);
         const alpha = Math.max(.28, Math.min(.86, .58 + depth / 360));
-        ctx.beginPath();
-        ctx.arc(p.x, p.y, size, 0, Math.PI * 2);
-        ctx.fillStyle = glow ? `rgba(243,7,0,${Math.min(.72, alpha + .04)})` : `rgba(31,32,28,${alpha})`;
-        ctx.fill();
+        const opacity = glow ? Math.min(.72, alpha + .04) : alpha;
+        const level = Math.max(0, Math.min(7, Math.round((opacity - .28) * 7 / .58)));
+        const batch = particleBatches[(glow ? 8 : 0) + level];
+        batch.path.moveTo(p.x + size, p.y);
+        batch.path.arc(p.x, p.y, size, 0, Math.PI * 2);
+        batch.used = true;
       }
 
-      if (now - lastAuto > 7600 && !mouse.down) {
+      for (const batch of particleBatches) {
+        if (!batch.used) continue;
+        ctx.fillStyle = batch.color;
+        ctx.globalAlpha = batch.alpha;
+        ctx.fill(batch.path);
+      }
+      ctx.globalAlpha = 1;
+
+      if (now - lastAuto > 7600 && !mouse.down && !reducedMotionQuery.matches) {
         setShape(shapeIndex + 1);
       }
       if (!reducedMotionQuery.matches) startParticles();
@@ -5779,32 +5826,45 @@
       if (liquid.active) liquidRaf = requestAnimationFrame(animateLiquid);
     }
 
-    window.addEventListener('resize', resize);
+    let resizeTimer = 0;
+    window.addEventListener('resize', () => {
+      clearTimeout(resizeTimer);
+      resizeTimer = setTimeout(resize, 120);
+    });
+    // Pointer events only store coordinates; no layout reads on the hot path.
     window.addEventListener('pointermove', (event) => {
-      if (!finePointerQuery.matches || event.pointerType === 'touch') return;
+      if (!particlesVisible || !finePointerQuery.matches || event.pointerType === 'touch') return;
       mouse.tx = event.clientX;
       mouse.ty = event.clientY;
       mouse.active = true;
-      if (navLinks) {
-        const rect = navLinks.getBoundingClientRect();
-        const x = ((event.clientX - rect.left) / rect.width) * 100;
-        navLinks.style.setProperty('--nav-x', `${Math.max(0, Math.min(100, x))}%`);
-      }
-      if (signalCard) {
-        const cardRect = signalCard.getBoundingClientRect();
-        const inside = event.clientX >= cardRect.left && event.clientX <= cardRect.right && event.clientY >= cardRect.top && event.clientY <= cardRect.bottom;
-        if (inside) {
-          const px = (event.clientX - cardRect.left) / cardRect.width;
-          const py = (event.clientY - cardRect.top) / cardRect.height;
-          signalCard.style.setProperty('--card-x', `${px * 100}%`);
-          signalCard.style.setProperty('--card-y', `${py * 100}%`);
-          signalCard.style.setProperty('--card-ry', `${(px - .5) * 22}deg`);
-          signalCard.style.setProperty('--card-rx', `${-(py - .5) * 16}deg`);
-        }
-      }
-    });
+    }, { passive: true });
+    let cardPointerRaf = 0;
+    let cardPointer = null;
+    signalCard?.addEventListener('pointermove', (event) => {
+      if (!finePointerQuery.matches || reducedMotionQuery.matches) return;
+      cardPointer = { x: event.clientX, y: event.clientY };
+      if (cardPointerRaf) return;
+      cardPointerRaf = requestAnimationFrame(() => {
+        cardPointerRaf = 0;
+        if (!cardPointer) return;
+        const rect = signalCard.getBoundingClientRect();
+        const px = (cardPointer.x - rect.left) / rect.width;
+        const py = (cardPointer.y - rect.top) / rect.height;
+        signalCard.style.setProperty('--card-x', `${px * 100}%`);
+        signalCard.style.setProperty('--card-y', `${py * 100}%`);
+        signalCard.style.setProperty('--card-ry', `${(px - .5) * 22}deg`);
+        signalCard.style.setProperty('--card-rx', `${-(py - .5) * 16}deg`);
+      });
+    }, { passive: true });
+    const clearParticlePointer = () => {
+      mouse.active = false;
+      mouse.down = false;
+      mouse.x = mouse.y = mouse.tx = mouse.ty = -9999;
+    };
+    document.documentElement.addEventListener('pointerleave', clearParticlePointer);
+    window.addEventListener('blur', clearParticlePointer);
     window.addEventListener('pointerdown', (event) => {
-      if (!finePointerQuery.matches || event.pointerType === 'touch') return;
+      if (!particlesVisible || !finePointerQuery.matches || event.pointerType === 'touch') return;
       mouse.down = true;
       if (!event.target.closest('button, a, .signal-card')) nextShape(1);
     });
@@ -5907,6 +5967,7 @@
       });
     });
     signalCard?.addEventListener('pointerleave', () => {
+      cardPointer = null;
       signalCard.style.setProperty('--card-rx', '0deg');
       signalCard.style.setProperty('--card-ry', '0deg');
       signalCard.style.setProperty('--card-x', '26%');
@@ -6136,14 +6197,21 @@
     });
     new IntersectionObserver(([entry]) => {
       particlesVisible = entry.isIntersecting;
-      if (particlesVisible) startParticles();
+      entry.target.classList.toggle('is-motion-paused', !particlesVisible);
+      lastParticleFrame = 0;
+      if (particlesVisible) { lastAuto = performance.now(); startParticles(); }
       else { cancelAnimationFrame(particleRaf); particleRaf = 0; }
     }).observe(document.getElementById('home'));
     document.addEventListener('visibilitychange', () => {
-      if (document.hidden) { cancelAnimationFrame(particleRaf); particleRaf = 0; }
-      else startParticles();
+      document.getElementById('home').classList.toggle('is-motion-paused', document.hidden || !particlesVisible);
+      lastParticleFrame = 0;
+      if (document.hidden) { clearParticlePointer(); cancelAnimationFrame(particleRaf); particleRaf = 0; }
+      else { lastAuto = performance.now(); startParticles(); }
     });
-    reducedMotionQuery.addEventListener('change', startParticles);
+    reducedMotionQuery.addEventListener('change', () => {
+      clearParticlePointer();
+      setShape(shapeIndex, true);
+    });
     startParticles();
   </script>
 </body>
